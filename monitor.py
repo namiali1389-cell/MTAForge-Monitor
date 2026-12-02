@@ -10,40 +10,66 @@ REDIS_URL = os.environ["UPSTASH_REDIS_REST_URL"].rstrip("/")
 REDIS_TOKEN = os.environ["UPSTASH_REDIS_REST_TOKEN"]
 REDIS_KEY = "mtaforge:servers:iran"
 
+TIMEOUT = 3
+RETRIES = 2
+MAX_WORKERS = 20
+
+
 def redis_command(*args):
     url = REDIS_URL + "/" + "/".join(
-        requests.utils.quote(str(x), safe="") for x in args
+        requests.utils.quote(str(arg), safe="") for arg in args
     )
+
     response = requests.get(
         url,
         headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
         timeout=20
     )
     response.raise_for_status()
-    data = response.json()
 
-    if data.get("error"):
-        raise Exception(data["error"])
+    result = response.json()
 
-    return data.get("result")
+    if result.get("error"):
+        raise RuntimeError(result["error"])
+
+    return result.get("result")
+
 
 def check_server(server):
     address = server.get("address", "")
 
     try:
         host, port = address.rsplit(":", 1)
-        port = int(port) + 123
+        query_port = int(port) + 123
 
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(3)
-            sock.sendto(b"s", (host, port))
-            data, _ = sock.recvfrom(2048)
+        for attempt in range(RETRIES):
+            try:
+                with socket.socket(
+                    socket.AF_INET, socket.SOCK_DGRAM
+                ) as sock:
+                    sock.settimeout(TIMEOUT)
+                    sock.sendto(b"s", (host, query_port))
+                    response, _ = sock.recvfrom(65535)
 
-        return bool(data)
+                if response.startswith(b"EYE1"):
+                    return "online"
 
-    except Exception as error:
-        print(f"Check failed for {address}: {error}")
-        return False
+                return "unknown"
+
+            except socket.timeout:
+                if attempt == RETRIES - 1:
+                    return "offline"
+
+            except OSError as error:
+                print(f"Network error for {address}: {error}")
+                return "unknown"
+
+    except (ValueError, OSError) as error:
+        print(f"Invalid address {address}: {error}")
+        return "unknown"
+
+    return "unknown"
+
 
 def main():
     print("MTAForge Monitor started")
@@ -55,31 +81,52 @@ def main():
         return
 
     servers = json.loads(raw)
+
+    if not isinstance(servers, list):
+        raise ValueError("Redis server data is not a list")
+
     checked_at = datetime.now(timezone.utc).isoformat()
 
-    with ThreadPoolExecutor(max_workers=20) as executor:
-        tasks = {
-            executor.submit(check_server, server): server
-            for server in servers
-            if server.get("address")
-            and server.get("manualStatus") != "maintenance"
-        }
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        tasks = {}
+
+        for server in servers:
+            if server.get("manualStatus") == "maintenance":
+                server["status"] = "maintenance"
+                server["checkedAt"] = checked_at
+                continue
+
+            if not server.get("address"):
+                continue
+
+            tasks[executor.submit(check_server, server)] = server
 
         for future in as_completed(tasks):
             server = tasks[future]
+            result = future.result()
 
-            if future.result():
+            if result == "online":
                 server["status"] = "online"
-            else:
+                server.pop("checkError", None)
+
+            elif result == "offline":
                 server["status"] = "offline"
+                server.pop("checkError", None)
+
+            else:
+                server["checkError"] = "No valid ASE response"
+                print(
+                    "Unknown status; keeping previous status:",
+                    server.get("address")
+                )
 
             server["checkedAt"] = checked_at
-            print(server["address"], server["status"])
 
-    for server in servers:
-        if server.get("manualStatus") == "maintenance":
-            server["status"] = "maintenance"
-            server["checkedAt"] = checked_at
+            print(
+                server.get("address"),
+                "=>",
+                server.get("status", "unknown")
+            )
 
     redis_command(
         "SET",
@@ -87,7 +134,8 @@ def main():
         json.dumps(servers, ensure_ascii=False)
     )
 
-    print("Monitor finished successfully.")
+    print("MTAForge Monitor finished.")
+
 
 if __name__ == "__main__":
     main()
