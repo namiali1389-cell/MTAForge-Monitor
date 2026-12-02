@@ -1,10 +1,10 @@
 
 import os
-import time
 import json
 import socket
 import requests
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 REDIS_URL = os.environ["UPSTASH_REDIS_REST_URL"].rstrip("/")
 REDIS_TOKEN = os.environ["UPSTASH_REDIS_REST_TOKEN"]
@@ -21,56 +21,73 @@ def redis_command(*args):
     )
     response.raise_for_status()
     data = response.json()
+
     if data.get("error"):
         raise Exception(data["error"])
+
     return data.get("result")
 
-def check_server(address):
+def check_server(server):
+    address = server.get("address", "")
+
     try:
         host, port = address.rsplit(":", 1)
         port = int(port) + 123
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(4)
-        sock.sendto(b"s", (host, port))
-        data, _ = sock.recvfrom(2048)
-        sock.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(3)
+            sock.sendto(b"s", (host, port))
+            data, _ = sock.recvfrom(2048)
 
         return bool(data)
-    except Exception:
+
+    except Exception as error:
+        print(f"Check failed for {address}: {error}")
         return False
 
 def main():
     print("MTAForge Monitor started")
 
-    while True:
-        try:
-            raw = redis_command("GET", REDIS_KEY)
-            servers = json.loads(raw) if raw else []
+    raw = redis_command("GET", REDIS_KEY)
 
-            for server in servers:
-                if server.get("manualStatus") == "maintenance":
-                    server["status"] = "maintenance"
-                    continue
+    if not raw:
+        print("No saved servers found.")
+        return
 
-                online = check_server(server["address"])
+    servers = json.loads(raw)
+    checked_at = datetime.now(timezone.utc).isoformat()
 
-                server["status"] = "online" if online else "offline"
-                server["checkedAt"] = datetime.now(
-                    timezone.utc
-                ).isoformat()
+    with ThreadPoolExecutor(max_workers=20) as executor:
+        tasks = {
+            executor.submit(check_server, server): server
+            for server in servers
+            if server.get("address")
+            and server.get("manualStatus") != "maintenance"
+        }
 
-                print(server["address"], server["status"])
+        for future in as_completed(tasks):
+            server = tasks[future]
 
-            redis_command("SET", REDIS_KEY, json.dumps(
-                servers, ensure_ascii=False
-            ))
+            if future.result():
+                server["status"] = "online"
+            else:
+                server["status"] = "offline"
 
-        except Exception as error:
-            print("Monitor error:", error)
+            server["checkedAt"] = checked_at
+            print(server["address"], server["status"])
 
-        time.sleep(300)
+    for server in servers:
+        if server.get("manualStatus") == "maintenance":
+            server["status"] = "maintenance"
+            server["checkedAt"] = checked_at
+
+    redis_command(
+        "SET",
+        REDIS_KEY,
+        json.dumps(servers, ensure_ascii=False)
+    )
+
+    print("Monitor finished successfully.")
 
 if __name__ == "__main__":
     main()
-
