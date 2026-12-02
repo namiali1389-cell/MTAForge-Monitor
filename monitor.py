@@ -11,13 +11,14 @@ REDIS_TOKEN = os.environ["UPSTASH_REDIS_REST_TOKEN"]
 REDIS_KEY = "mtaforge:servers:iran"
 
 TIMEOUT = 3
-RETRIES = 2
 MAX_WORKERS = 20
+OFFLINE_THRESHOLD = 3
 
 
 def redis_command(*args):
     url = REDIS_URL + "/" + "/".join(
-        requests.utils.quote(str(arg), safe="") for arg in args
+        requests.utils.quote(str(arg), safe="")
+        for arg in args
     )
 
     response = requests.get(
@@ -25,50 +26,37 @@ def redis_command(*args):
         headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
         timeout=20
     )
+
     response.raise_for_status()
+    data = response.json()
 
-    result = response.json()
+    if data.get("error"):
+        raise RuntimeError(data["error"])
 
-    if result.get("error"):
-        raise RuntimeError(result["error"])
-
-    return result.get("result")
+    return data.get("result")
 
 
 def check_server(server):
-    address = server.get("address", "")
-
     try:
-        host, port = address.rsplit(":", 1)
+        host, port = server["address"].rsplit(":", 1)
         query_port = int(port) + 123
 
-        for attempt in range(RETRIES):
-            try:
-                with socket.socket(
-                    socket.AF_INET, socket.SOCK_DGRAM
-                ) as sock:
-                    sock.settimeout(TIMEOUT)
-                    sock.sendto(b"s", (host, query_port))
-                    response, _ = sock.recvfrom(65535)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(TIMEOUT)
+            sock.sendto(b"s", (host, query_port))
+            response, _ = sock.recvfrom(65535)
 
-                if response.startswith(b"EYE1"):
-                    return "online"
+        if response.startswith(b"EYE1"):
+            return "online"
 
-                return "unknown"
-
-            except socket.timeout:
-                if attempt == RETRIES - 1:
-                    return "offline"
-
-            except OSError as error:
-                print(f"Network error for {address}: {error}")
-                return "unknown"
-
-    except (ValueError, OSError) as error:
-        print(f"Invalid address {address}: {error}")
         return "unknown"
 
-    return "unknown"
+    except socket.timeout:
+        return "offline"
+
+    except Exception as error:
+        print(f"Check error for {server.get('address')}: {error}")
+        return "unknown"
 
 
 def main():
@@ -83,49 +71,65 @@ def main():
     servers = json.loads(raw)
 
     if not isinstance(servers, list):
-        raise ValueError("Redis server data is not a list")
+        raise ValueError("Invalid server list in Redis")
 
     checked_at = datetime.now(timezone.utc).isoformat()
 
+    tasks = {}
+
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        tasks = {}
 
         for server in servers:
+
             if server.get("manualStatus") == "maintenance":
                 server["status"] = "maintenance"
-                server["checkedAt"] = checked_at
+                continue
+
+            # سرورهای حاضر در فهرست رسمی آنلاین هستند.
+            # برای آن‌ها نیازی به UDP نیست.
+            if server.get("listed") is True:
+                server["status"] = "online"
+                server["failureCount"] = 0
                 continue
 
             if not server.get("address"):
                 continue
 
-            tasks[executor.submit(check_server, server)] = server
+            tasks[
+                executor.submit(check_server, server)
+            ] = server
 
         for future in as_completed(tasks):
             server = tasks[future]
             result = future.result()
 
+            server["monitorCheckedAt"] = checked_at
+
             if result == "online":
                 server["status"] = "online"
-                server.pop("checkError", None)
+                server["failureCount"] = 0
 
             elif result == "offline":
-                server["status"] = "offline"
-                server.pop("checkError", None)
+                failures = int(server.get("failureCount", 0)) + 1
+                server["failureCount"] = failures
+
+                if failures >= OFFLINE_THRESHOLD:
+                    server["status"] = "offline"
+                else:
+                    server["status"] = "not_listed"
 
             else:
-                server["checkError"] = "No valid ASE response"
-                print(
-                    "Unknown status; keeping previous status:",
-                    server.get("address")
+                # خطای نامشخص را آفلاین حساب نمی‌کنیم.
+                server["status"] = server.get(
+                    "status", "not_listed"
                 )
-
-            server["checkedAt"] = checked_at
 
             print(
                 server.get("address"),
                 "=>",
-                server.get("status", "unknown")
+                server.get("status"),
+                "| failures:",
+                server.get("failureCount", 0)
             )
 
     redis_command(
@@ -134,7 +138,7 @@ def main():
         json.dumps(servers, ensure_ascii=False)
     )
 
-    print("MTAForge Monitor finished.")
+    print("MTAForge Monitor finished successfully.")
 
 
 if __name__ == "__main__":
